@@ -61,6 +61,12 @@ the effective cache duration will be within this range: `(X-1, X] seconds`.
 This is because that sub-second time at the moment will be ignored when calculating the
 the expiration: for example, if the current time is 8:15::01.800 (800 milliseconds passed
 since 8:15::01), the actual duration will be `X-800ms`.
+* `Peek` and `PeekWithExpiration` do not check expiry, so they may return an expired
+value. For a diagnostic view that also reports whether the entry has expired, use
+`Preview`: it returns the last value, its absolute `ExpireAt`, whether it is already
+expired, and a `Generation` token. `PreviewAt` re-reads the entry only if it still
+belongs to that generation. Ordinary `Get` keeps its usual semantics and still rejects
+and cleans up expired entries; a preview never revives a cleaned-up value.
 
 ## How it is done
 

@@ -12,13 +12,14 @@ const ENTRY_HDR_SIZE = 24
 var ErrLargeKey = errors.New("The key is larger than 65535")
 var ErrLargeEntry = errors.New("The entry size is larger than 1/1024 of cache size")
 var ErrNotFound = errors.New("Entry not found")
+var ErrStaleGeneration = errors.New("Preview generation is no longer current")
 
 // entry pointer struct points to an entry in ring buffer
 type entryPtr struct {
 	offset   int64  // entry offset in ring buffer
 	hash16   uint16 // entries are ordered by hash16 in a slot.
 	keyLen   uint16 // used to compare a key
-	reserved uint32
+	reserved uint32 // write generation of the entry this pointer refers to
 }
 
 // entry header struct in ring buffer, followed by key and value.
@@ -39,7 +40,7 @@ type entryHdr struct {
 type segment struct {
 	rb            RingBuf // ring buffer that stores data
 	segId         int
-	_             uint32
+	generation    uint32 // last generation handed out in this segment
 	missCount     int64
 	hitCount      int64
 	entryCount    int64
@@ -66,6 +67,17 @@ func newSegment(bufSize int, segId int, timer Timer) (seg segment) {
 	return
 }
 
+// nextGeneration returns the generation token for a new write of this
+// segment. Generations are strictly increasing within a segment (they only
+// wrap after 2^32-1 writes) and zero is reserved to mean "no write".
+func (seg *segment) nextGeneration() Generation {
+	seg.generation++
+	if seg.generation == 0 {
+		seg.generation = 1
+	}
+	return Generation(seg.generation)
+}
+
 func (seg *segment) set(key, value []byte, hashVal uint64, expireSeconds int) (err error) {
 	if len(key) > 65535 {
 		return ErrLargeKey
@@ -86,6 +98,8 @@ func (seg *segment) set(key, value []byte, hashVal uint64, expireSeconds int) (e
 	slot := seg.getSlot(slotId)
 	idx, match := seg.lookup(slot, hash16, key)
 
+	gen := seg.nextGeneration()
+
 	var hdrBuf [ENTRY_HDR_SIZE]byte
 	hdr := (*entryHdr)(unsafe.Pointer(&hdrBuf[0]))
 	if match {
@@ -100,6 +114,7 @@ func (seg *segment) set(key, value []byte, hashVal uint64, expireSeconds int) (e
 		hdr.valLen = uint32(len(value))
 		if hdr.valCap >= hdr.valLen {
 			// in place overwrite
+			matchedPtr.reserved = uint32(gen)
 			atomic.AddInt64(&seg.totalTime, int64(hdr.accessTime)-int64(originAccessTime))
 			seg.rb.WriteAt(hdrBuf[:], matchedPtr.offset)
 			seg.rb.WriteAt(value, matchedPtr.offset+ENTRY_HDR_SIZE+int64(hdr.keyLen))
@@ -139,7 +154,7 @@ func (seg *segment) set(key, value []byte, hashVal uint64, expireSeconds int) (e
 		// assert(match == false)
 	}
 	newOff := seg.rb.End()
-	seg.insertEntryPtr(slotId, hash16, newOff, idx, hdr.keyLen)
+	seg.insertEntryPtr(slotId, hash16, newOff, idx, hdr.keyLen, gen)
 	seg.rb.Write(hdrBuf[:])
 	seg.rb.Write(key)
 	seg.rb.Write(value)
@@ -187,6 +202,7 @@ func (seg *segment) touch(key []byte, hashVal uint64, expireSeconds int) (err er
 	hdr.accessTime = now
 	hdr.expireAt = expireAt
 	// in place overwrite
+	matchedPtr.reserved = uint32(seg.nextGeneration())
 	atomic.AddInt64(&seg.totalTime, int64(hdr.accessTime)-int64(originAccessTime))
 	seg.rb.WriteAt(hdrBuf[:], matchedPtr.offset)
 	atomic.AddInt64(&seg.touched, 1)
@@ -236,7 +252,7 @@ func (seg *segment) evacuate(entryLen int64, slotId uint8, now uint32) (slotModi
 }
 
 func (seg *segment) get(key, buf []byte, hashVal uint64, peek bool) (value []byte, expireAt uint32, err error) {
-	hdr, ptrOffset, err := seg.locate(key, hashVal, peek)
+	hdr, ptr, err := seg.locate(key, hashVal, peek)
 	if err != nil {
 		return
 	}
@@ -247,9 +263,37 @@ func (seg *segment) get(key, buf []byte, hashVal uint64, peek bool) (value []byt
 		value = make([]byte, hdr.valLen)
 	}
 
-	seg.rb.ReadAt(value, ptrOffset+ENTRY_HDR_SIZE+int64(hdr.keyLen))
+	seg.rb.ReadAt(value, ptr.offset+ENTRY_HDR_SIZE+int64(hdr.keyLen))
 	if !peek {
 		atomic.AddInt64(&seg.hitCount, 1)
+	}
+	return
+}
+
+// preview reads a resident entry without updating access time or counters and
+// without deleting it when expired, so its last value and expiration stay
+// observable until a normal read or the background evacuation cleans it up.
+// It reports whether the entry has already expired at the segment's current
+// time. When checkGen is set the entry must still belong to want, otherwise
+// ErrStaleGeneration is returned.
+func (seg *segment) preview(key []byte, hashVal uint64, want Generation, checkGen bool) (p Preview, err error) {
+	hdr, ptr, err := seg.locate(key, hashVal, true)
+	if err != nil {
+		return
+	}
+	gen := seg.generationOf(ptr)
+	if checkGen && gen != want {
+		err = ErrStaleGeneration
+		return
+	}
+	value := make([]byte, hdr.valLen)
+	seg.rb.ReadAt(value, ptr.offset+ENTRY_HDR_SIZE+int64(hdr.keyLen))
+	now := seg.timer.Now()
+	p = Preview{
+		Value:      value,
+		ExpireAt:   hdr.expireAt,
+		Generation: gen,
+		Expired:    isExpired(hdr.expireAt, now),
 	}
 	return
 }
@@ -257,11 +301,11 @@ func (seg *segment) get(key, buf []byte, hashVal uint64, peek bool) (value []byt
 // view provides zero-copy access to the element's value, without copying to
 // an intermediate buffer.
 func (seg *segment) view(key []byte, fn func([]byte) error, hashVal uint64, peek bool) (err error) {
-	hdr, ptrOffset, err := seg.locate(key, hashVal, peek)
+	hdr, ptr, err := seg.locate(key, hashVal, peek)
 	if err != nil {
 		return
 	}
-	start := ptrOffset + ENTRY_HDR_SIZE + int64(hdr.keyLen)
+	start := ptr.offset + ENTRY_HDR_SIZE + int64(hdr.keyLen)
 	val, err := seg.rb.Slice(start, int64(hdr.valLen))
 	if err != nil {
 		return err
@@ -273,7 +317,7 @@ func (seg *segment) view(key []byte, fn func([]byte) error, hashVal uint64, peek
 	return
 }
 
-func (seg *segment) locate(key []byte, hashVal uint64, peek bool) (hdrEntry entryHdr, ptrOffset int64, err error) {
+func (seg *segment) locate(key []byte, hashVal uint64, peek bool) (hdrEntry entryHdr, ptr entryPtr, err error) {
 	slotId := uint8(hashVal >> 8)
 	hash16 := uint16(hashVal >> 16)
 	slot := seg.getSlot(slotId)
@@ -285,7 +329,7 @@ func (seg *segment) locate(key []byte, hashVal uint64, peek bool) (hdrEntry entr
 		}
 		return
 	}
-	ptr := &slot[idx]
+	ptr = slot[idx]
 
 	var hdrBuf [ENTRY_HDR_SIZE]byte
 	seg.rb.ReadAt(hdrBuf[:], ptr.offset)
@@ -297,13 +341,24 @@ func (seg *segment) locate(key []byte, hashVal uint64, peek bool) (hdrEntry entr
 			atomic.AddInt64(&seg.totalExpired, 1)
 			err = ErrNotFound
 			atomic.AddInt64(&seg.missCount, 1)
+			ptr = entryPtr{}
 			return
 		}
 		atomic.AddInt64(&seg.totalTime, int64(now-hdr.accessTime))
 		hdr.accessTime = now
 		seg.rb.WriteAt(hdrBuf[:], ptr.offset)
 	}
-	return *hdr, ptr.offset, nil
+	return *hdr, ptr, nil
+}
+
+// generationOf converts the per-segment write counter stored in an entry
+// pointer into the public token handed out by Preview. The segment id in the
+// high 32 bits keeps tokens from different segments distinct.
+func (seg *segment) generationOf(ptr entryPtr) Generation {
+	if ptr.reserved == 0 {
+		return 0
+	}
+	return Generation(uint64(seg.segId)<<32 | uint64(ptr.reserved))
 }
 
 func (seg *segment) del(key []byte, hashVal uint64) (affected bool) {
@@ -366,7 +421,7 @@ func (seg *segment) updateEntryPtr(slotId uint8, hash16 uint16, oldOff, newOff i
 	ptr.offset = newOff
 }
 
-func (seg *segment) insertEntryPtr(slotId uint8, hash16 uint16, offset int64, idx int, keyLen uint16) {
+func (seg *segment) insertEntryPtr(slotId uint8, hash16 uint16, offset int64, idx int, keyLen uint16, gen Generation) {
 	if seg.slotLens[slotId] == seg.slotCap {
 		seg.expand()
 	}
@@ -377,6 +432,7 @@ func (seg *segment) insertEntryPtr(slotId uint8, hash16 uint16, offset int64, id
 	slot[idx].offset = offset
 	slot[idx].hash16 = hash16
 	slot[idx].keyLen = keyLen
+	slot[idx].reserved = uint32(gen)
 }
 
 func (seg *segment) delEntryPtrByOffset(slotId uint8, hash16 uint16, offset int64) {

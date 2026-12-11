@@ -166,7 +166,11 @@ func (cache *Cache) Update(key []byte, updater Updater) (found bool, replaced bo
 
 // Peek returns the value or not found error, without updating access time or counters.
 // Warning: No expiry check is performed so if an expired value is found, it will be
-// returned without error
+// returned without error.
+//
+// Peek reports the raw resident entry without a write identity, so a value read
+// before a rewrite cannot be distinguished from the current one. Use Preview
+// when the result must be tied to the write it came from.
 func (cache *Cache) Peek(key []byte) (value []byte, err error) {
 	hashVal := hashFunc(key)
 	segID := hashVal & segmentAndOpVal
@@ -178,7 +182,10 @@ func (cache *Cache) Peek(key []byte) (value []byte, err error) {
 
 // PeekWithExpiration returns the value and expiration time, without updating access time or counters.
 // Warning: No expiry check is performed so if an expired value is found, it will be
-// returned without error
+// returned without error.
+//
+// The value and expiry are not tied to a write generation. Use Preview to
+// obtain a Generation and re-check it with PreviewAt before acting on the data.
 func (cache *Cache) PeekWithExpiration(key []byte) (value []byte, expireAt uint32, err error) {
 	hashVal := hashFunc(key)
 	segID := hashVal & segmentAndOpVal
