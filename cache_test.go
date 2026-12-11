@@ -350,6 +350,216 @@ func TestMultiGet(t *testing.T) {
 	}
 }
 
+func TestMultiGetCursor(t *testing.T) {
+	// Independent key table: key -> value and TTL. The expected result for
+	// every position of the fixed key sequence is derived from this table
+	// alone, never from the batch entry under test.
+	stored := []struct {
+		key    string
+		value  string
+		expire int
+	}{
+		{"alpha", "A", 0},   // no expiry
+		{"beta", "B", 100},  // short TTL
+		{"gamma", "C", 3600}, // long TTL
+		{"delta", "D", 7},   // shorter TTL
+	}
+	table := make(map[string]string, len(stored))
+	for _, e := range stored {
+		table[e.key] = e.value
+	}
+	// Fixed key sequence with duplicate keys and missing keys.
+	seq := []string{
+		"alpha", "missing-1", "beta", "alpha", "gamma",
+		"missing-2", "delta", "beta", "missing-1",
+	}
+	keys := make([][]byte, len(seq))
+	for i, k := range seq {
+		keys[i] = []byte(k)
+	}
+	wantValue := func(i int) []byte {
+		if v, ok := table[seq[i]]; ok {
+			return []byte(v)
+		}
+		return nil
+	}
+	wantErr := func(i int) error {
+		if _, ok := table[seq[i]]; ok {
+			return nil
+		}
+		return ErrNotFound
+	}
+	newCache := func() *Cache {
+		c := NewCache(1024 * 1024)
+		for _, e := range stored {
+			if err := c.Set([]byte(e.key), []byte(e.value), e.expire); err != nil {
+				t.Fatalf("Set(%q): %v", e.key, err)
+			}
+		}
+		return c
+	}
+	drain := func(c *MultiGetCursor) (values [][]byte, errs []error) {
+		for {
+			v, err, ok := c.Next()
+			if !ok {
+				return values, errs
+			}
+			values = append(values, v)
+			errs = append(errs, err)
+		}
+	}
+	checkPosition := func(name string, i int, value []byte, err error) {
+		t.Helper()
+		if want, got := wantErr(i), err; got != want {
+			t.Errorf("%s position %d (%q): err=%v, want %v", name, i, seq[i], got, want)
+		}
+		if want, got := wantValue(i), value; !bytes.Equal(want, got) {
+			t.Errorf("%s position %d (%q): value=%q, want %q", name, i, seq[i], got, want)
+		}
+	}
+
+	// Reference: the same fixed sequence read through the single-key Get
+	// entry on an identical cache.
+	ref := newCache()
+	refValues := make([][]byte, len(keys))
+	refErrs := make([]error, len(keys))
+	for i, k := range keys {
+		refValues[i], refErrs[i] = ref.Get(k)
+	}
+
+	t.Run("ordered_results_match_single_get", func(t *testing.T) {
+		cache := newCache()
+		entryBefore, touchedBefore := cache.EntryCount(), cache.TouchedCount()
+		expiresBefore := make(map[string]uint32, len(stored))
+		for _, e := range stored {
+			_, expireAt, err := cache.GetWithExpiration([]byte(e.key))
+			if err != nil {
+				t.Fatalf("GetWithExpiration(%q): %v", e.key, err)
+			}
+			expiresBefore[e.key] = expireAt
+		}
+		hitsBefore, missesBefore := cache.HitCount(), cache.MissCount()
+
+		cursor := cache.NewMultiGetCursor(keys)
+		if cursor.Len() != len(keys) || cursor.Position() != 0 {
+			t.Fatalf("new cursor: Len=%d Position=%d, want %d, 0", cursor.Len(), cursor.Position(), len(keys))
+		}
+		values, errs := drain(cursor)
+		if len(values) != len(keys) || len(errs) != len(keys) {
+			t.Fatalf("got %d values and %d errs for %d keys; missing positions must not be compressed",
+				len(values), len(errs), len(keys))
+		}
+		for i := range keys {
+			checkPosition("cursor", i, values[i], errs[i])
+			// The batch entry must agree with the single-key Get entry.
+			if !bytes.Equal(values[i], refValues[i]) || errs[i] != refErrs[i] {
+				t.Errorf("position %d (%q): batch=(%q,%v), single Get=(%q,%v)",
+					i, seq[i], values[i], errs[i], refValues[i], refErrs[i])
+			}
+		}
+		if cursor.Position() != len(keys) {
+			t.Errorf("Position()=%d after drain, want %d", cursor.Position(), len(keys))
+		}
+		if v, err, ok := cursor.Next(); ok || v != nil || err != nil {
+			t.Errorf("Next on exhausted cursor: (%q, %v, %v), want (nil, nil, false)", v, err, ok)
+		}
+
+		// The batch entry must not change hit/TTL statistics beyond what the
+		// same sequence of single-key Gets does.
+		if got, want := cache.HitCount()-hitsBefore, ref.HitCount(); got != want {
+			t.Errorf("batch hits=%d, single-Get hits=%d", got, want)
+		}
+		if got, want := cache.MissCount()-missesBefore, ref.MissCount(); got != want {
+			t.Errorf("batch misses=%d, single-Get misses=%d", got, want)
+		}
+		if got := cache.EntryCount(); got != entryBefore {
+			t.Errorf("EntryCount changed by batch: %d -> %d", entryBefore, got)
+		}
+		if got := cache.TouchedCount(); got != touchedBefore {
+			t.Errorf("TouchedCount changed by batch: %d -> %d", touchedBefore, got)
+		}
+		for _, e := range stored {
+			_, expireAt, err := cache.GetWithExpiration([]byte(e.key))
+			if err != nil {
+				t.Fatalf("GetWithExpiration(%q) after batch: %v", e.key, err)
+			}
+			if expireAt != expiresBefore[e.key] {
+				t.Errorf("expireAt of %q changed by batch: %d -> %d", e.key, expiresBefore[e.key], expireAt)
+			}
+		}
+	})
+
+	t.Run("resume_after_cancel", func(t *testing.T) {
+		cache := newCache()
+		const cancelAt = 4
+		cursor := cache.NewMultiGetCursor(keys)
+		var values [][]byte
+		var errs []error
+		for i := 0; i < cancelAt; i++ {
+			v, err, ok := cursor.Next()
+			if !ok {
+				t.Fatalf("cursor exhausted after %d of %d positions", i, len(keys))
+			}
+			values = append(values, v)
+			errs = append(errs, err)
+		}
+		// Cancel: the position is the only state needed to resume.
+		resumeFrom := cursor.Position()
+		if resumeFrom != cancelAt {
+			t.Fatalf("Position()=%d, want %d", resumeFrom, cancelAt)
+		}
+
+		resumed := cache.NewMultiGetCursorFrom(keys, resumeFrom)
+		tailValues, tailErrs := drain(resumed)
+		values = append(values, tailValues...)
+		errs = append(errs, tailErrs...)
+
+		// No position repeated or omitted across the cancel boundary.
+		if len(values) != len(keys) {
+			t.Fatalf("resumed batch produced %d results, want %d", len(values), len(keys))
+		}
+		for i := range keys {
+			checkPosition("resumed", i, values[i], errs[i])
+		}
+		// Total hit/miss statistics equal the pure single-Get reference:
+		// nothing was read twice or skipped.
+		if got, want := cache.HitCount(), ref.HitCount(); got != want {
+			t.Errorf("resumed batch hits=%d, single-Get hits=%d", got, want)
+		}
+		if got, want := cache.MissCount(), ref.MissCount(); got != want {
+			t.Errorf("resumed batch misses=%d, single-Get misses=%d", got, want)
+		}
+	})
+
+	t.Run("resume_positions", func(t *testing.T) {
+		cache := newCache()
+		// Resuming from every position must cover the tail exactly.
+		for from := 0; from <= len(keys); from++ {
+			values, errs := drain(cache.NewMultiGetCursorFrom(keys, from))
+			if len(values) != len(keys)-from {
+				t.Fatalf("from=%d: got %d results, want %d", from, len(values), len(keys)-from)
+			}
+			for i := range values {
+				checkPosition(fmt.Sprintf("from=%d", from), from+i, values[i], errs[i])
+			}
+		}
+		// Out-of-range positions are clamped.
+		if c := cache.NewMultiGetCursorFrom(keys, -1); c.Position() != 0 {
+			t.Errorf("from=-1: Position()=%d, want 0", c.Position())
+		}
+		if c := cache.NewMultiGetCursorFrom(keys, len(keys)+10); c.Position() != len(keys) {
+			t.Errorf("from=len+10: Position()=%d, want %d", c.Position(), len(keys))
+		}
+		if _, _, ok := cache.NewMultiGetCursorFrom(keys, len(keys)+10).Next(); ok {
+			t.Error("cursor clamped to end should be exhausted")
+		}
+		// Empty sequence.
+		if _, _, ok := cache.NewMultiGetCursor(nil).Next(); ok {
+			t.Error("cursor over nil keys should be exhausted")
+		}
+	})
+}
+
 func TestGetWithExpirationAndBuf(t *testing.T) {
 	cache := NewCache(1024)
 	key := []byte("abcd")

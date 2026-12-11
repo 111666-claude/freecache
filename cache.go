@@ -127,6 +127,77 @@ func (cache *Cache) MultiGet(keys [][]byte) (values [][]byte, errs []error) {
 	return values, errs
 }
 
+// MultiGetCursor reads a fixed sequence of keys in request order, one key
+// per call, and exposes the position of the next unread key so that an
+// interrupted batch can be resumed without re-reading or skipping any
+// position.
+//
+// Each Next call performs exactly one single-key Get: hit/miss counters,
+// access-time updates and expiry handling are identical to calling Get for
+// that key, and reads never change EntryCount or TouchedCount. Results
+// strictly follow the request order: every position in the key sequence
+// produces exactly one result, duplicate keys are independent lookups with
+// one result per occurrence, and a miss consumes its position instead of
+// being compressed out of the sequence.
+//
+// A cursor is not safe for concurrent use, and the key sequence must not be
+// modified while a cursor over it is in use.
+type MultiGetCursor struct {
+	cache *Cache
+	keys  [][]byte
+	pos   int
+}
+
+// NewMultiGetCursor returns a cursor that reads keys in request order
+// starting from the first key. It is equivalent to
+// NewMultiGetCursorFrom(keys, 0).
+func (cache *Cache) NewMultiGetCursor(keys [][]byte) *MultiGetCursor {
+	return cache.NewMultiGetCursorFrom(keys, 0)
+}
+
+// NewMultiGetCursorFrom returns a cursor that resumes a batch at keys[from]:
+// the first Next call reads keys[from]. from is clamped to [0, len(keys)],
+// so a cursor created with from >= len(keys) is already exhausted.
+// Passing the Position of a cursor whose batch was cancelled continues the
+// same key sequence exactly where it stopped: positions already returned
+// are not repeated and no position is omitted.
+func (cache *Cache) NewMultiGetCursorFrom(keys [][]byte, from int) *MultiGetCursor {
+	if from < 0 {
+		from = 0
+	}
+	if from > len(keys) {
+		from = len(keys)
+	}
+	return &MultiGetCursor{cache: cache, keys: keys, pos: from}
+}
+
+// Next reads the next key in the sequence and returns its value and error,
+// exactly as Get would for that key. ok is false once every position has
+// been consumed. A miss still consumes its position: ok is true, value is
+// nil and err is ErrNotFound.
+func (c *MultiGetCursor) Next() (value []byte, err error, ok bool) {
+	if c.pos >= len(c.keys) {
+		return nil, nil, false
+	}
+	value, err = c.cache.Get(c.keys[c.pos])
+	c.pos++
+	return value, err, true
+}
+
+// Position returns the index of the next key to be read, i.e. the number of
+// positions already consumed. It is a stable resume token: after a batch is
+// cancelled, NewMultiGetCursorFrom(keys, cursor.Position()) resumes the
+// same key sequence at the first unread key.
+func (c *MultiGetCursor) Position() int {
+	return c.pos
+}
+
+// Len returns the total number of positions in the key sequence, including
+// positions already consumed.
+func (c *MultiGetCursor) Len() int {
+	return len(c.keys)
+}
+
 // GetFn is equivalent to Get or GetWithBuf, but it attempts to be zero-copy,
 // calling the provided function with slice view over the current underlying
 // value of the key in memory. The slice is constrained in length and capacity.
