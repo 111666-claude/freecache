@@ -182,22 +182,105 @@ func (seg *segment) touch(key []byte, hashVal uint64, expireSeconds int) (err er
 		err = ErrNotFound
 		return
 	}
+	now := seg.timer.Now()
+	return seg.touchIndex(slotId, hash16, idx, expireAtFrom(now, expireSeconds), now)
+}
+
+// touchBatch is the shared-clock variant used by a batch publish. Every key of
+// one batch is extended against the same now, so all extended entries get the
+// same new deadline. The caller holds the segment lock. Missing and expired
+// keys both return ErrNotFound, exactly like Touch.
+//
+// On success it returns the header state needed to undo the write in place.
+func (seg *segment) touchBatch(key []byte, slotId uint8, hash16 uint16, expireAt, now uint32) (undo touchUndo, err error) {
+	slot := seg.getSlot(slotId)
+	idx, match := seg.lookup(slot, hash16, key)
+	if !match {
+		return undo, ErrNotFound
+	}
+	offset := slot[idx].offset
+
+	var hdrBuf [ENTRY_HDR_SIZE]byte
+	if _, err = seg.rb.ReadAt(hdrBuf[:], offset); err != nil {
+		return undo, err
+	}
+	hdr := (*entryHdr)(unsafe.Pointer(&hdrBuf[0]))
+	if isExpired(hdr.expireAt, now) {
+		seg.delEntryPtr(slotId, slot, idx)
+		atomic.AddInt64(&seg.totalExpired, 1)
+		atomic.AddInt64(&seg.missCount, 1)
+		return undo, ErrNotFound
+	}
+
+	undo = touchUndo{offset: offset, accessTime: hdr.accessTime, expireAt: hdr.expireAt}
+	hdr.accessTime = now
+	hdr.expireAt = expireAt
+	atomic.AddInt64(&seg.totalTime, int64(now)-int64(undo.accessTime))
+	if _, err = seg.rb.WriteAt(hdrBuf[:], offset); err != nil {
+		atomic.AddInt64(&seg.totalTime, int64(undo.accessTime)-int64(now))
+		return touchUndo{}, err
+	}
+	atomic.AddInt64(&seg.touched, 1)
+	return undo, nil
+}
+
+// touchUndo is the header state a batch commit must restore when it aborts.
+type touchUndo struct {
+	offset     int64
+	accessTime uint32
+	expireAt   uint32
+}
+
+// restoreTouch reverses one applied touchBatch. The caller holds the segment
+// lock and has not mutated the header since.
+func (seg *segment) restoreTouch(offset int64, expireAt, accessTime uint32) {
+	var hdrBuf [ENTRY_HDR_SIZE]byte
+	if _, err := seg.rb.ReadAt(hdrBuf[:], offset); err != nil {
+		return
+	}
+	hdr := (*entryHdr)(unsafe.Pointer(&hdrBuf[0]))
+	atomic.AddInt64(&seg.totalTime, int64(accessTime)-int64(hdr.accessTime))
+	hdr.accessTime = accessTime
+	hdr.expireAt = expireAt
+	// The header was written by touchBatch in the same critical section, so
+	// this range is valid; ignore a theoretical error like the write paths do.
+	_, _ = seg.rb.WriteAt(hdrBuf[:], offset)
+	atomic.AddInt64(&seg.touched, -1)
+}
+
+// peekHeader returns the stored expiration of a key without changing access
+// time, counters or deletion state. Expired entries are reported as found so
+// the caller can distinguish them from missing ones.
+func (seg *segment) peekHeader(key []byte, slotId uint8, hash16 uint16) (expireAt uint32, found bool) {
+	slot := seg.getSlot(slotId)
+	idx, match := seg.lookup(slot, hash16, key)
+	if !match {
+		return 0, false
+	}
+	var hdrBuf [ENTRY_HDR_SIZE]byte
+	if _, err := seg.rb.ReadAt(hdrBuf[:], slot[idx].offset); err != nil {
+		return 0, false
+	}
+	hdr := (*entryHdr)(unsafe.Pointer(&hdrBuf[0]))
+	return hdr.expireAt, true
+}
+
+// touchIndex updates the expiration of the slot entry at idx in place. The
+// caller must hold the segment lock.
+func (seg *segment) touchIndex(slotId uint8, hash16 uint16, idx int, expireAt, now uint32) error {
+	slot := seg.getSlot(slotId)
 	matchedPtr := &slot[idx]
 
 	var hdrBuf [ENTRY_HDR_SIZE]byte
 	seg.rb.ReadAt(hdrBuf[:], matchedPtr.offset)
 	hdr := (*entryHdr)(unsafe.Pointer(&hdrBuf[0]))
 
-	now := seg.timer.Now()
 	if isExpired(hdr.expireAt, now) {
 		seg.delEntryPtr(slotId, slot, idx)
 		atomic.AddInt64(&seg.totalExpired, 1)
-		err = ErrNotFound
 		atomic.AddInt64(&seg.missCount, 1)
-		return
+		return ErrNotFound
 	}
-
-	expireAt := expireAtFrom(now, expireSeconds)
 
 	originAccessTime := hdr.accessTime
 	hdr.accessTime = now
@@ -206,7 +289,7 @@ func (seg *segment) touch(key []byte, hashVal uint64, expireSeconds int) (err er
 	atomic.AddInt64(&seg.totalTime, int64(hdr.accessTime)-int64(originAccessTime))
 	seg.rb.WriteAt(hdrBuf[:], matchedPtr.offset)
 	atomic.AddInt64(&seg.touched, 1)
-	return
+	return nil
 }
 
 func (seg *segment) evacuate(entryLen int64, slotId uint8, now uint32) (slotModified bool) {
