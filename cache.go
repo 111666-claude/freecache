@@ -67,6 +67,8 @@ func (cache *Cache) Set(key, value []byte, expireSeconds int) (err error) {
 
 // Touch updates the expiration time of an existing key. expireSeconds <= 0 means no expire,
 // but it can be evicted when cache is full.
+// An expired key reports ErrNotFound and is left in place, so it can still be
+// deleted or overwritten explicitly.
 func (cache *Cache) Touch(key []byte, expireSeconds int) (err error) {
 	hashVal := hashFunc(key)
 	segID := hashVal & segmentAndOpVal
@@ -76,7 +78,20 @@ func (cache *Cache) Touch(key []byte, expireSeconds int) (err error) {
 	return
 }
 
-// Get returns the value or not found error.
+// Get returns the value or an error describing why it is unavailable.
+//
+// The read entry points use the same sentinel errors, so a caller can map the
+// outcome of Get and Peek to the same states without inspecting error text:
+//
+//   - ErrNotFound: the key was never stored, or was deleted/evicted.
+//   - ErrExpired: the key is present but its expiration has passed. ErrExpired
+//     wraps ErrNotFound, so errors.Is(err, ErrNotFound) is still true; check
+//     errors.Is(err, ErrExpired) first to distinguish the two.
+//   - ErrLargeKey: the key cannot be stored because it is longer than 65535.
+//
+// An error never changes the cache: it does not remove the entry or alter its
+// expiration, so after ErrExpired a retry reports ErrExpired again and Del
+// still reports the entry as affected.
 func (cache *Cache) Get(key []byte) (value []byte, err error) {
 	hashVal := hashFunc(key)
 	segID := hashVal & segmentAndOpVal
@@ -93,8 +108,11 @@ func (cache *Cache) Get(key []byte) (value []byte, err error) {
 // In moth cases, this method will not alloc a byte buffer. The only exception
 // is when the value wraps around the underlying segment ring buffer.
 //
-// The method will return ErrNotFound is there's a miss, and the function will
-// not be called. Errors returned by the function will be propagated.
+// The method uses the same sentinel errors as Get: ErrNotFound for a key that
+// was never stored, ErrExpired for a present but expired key (which wraps
+// ErrNotFound), and ErrLargeKey for a key that cannot be stored. The function
+// is not called when an error is returned. Errors returned by the function
+// are propagated.
 func (cache *Cache) GetFn(key []byte, fn func([]byte) error) (err error) {
 	hashVal := hashFunc(key)
 	segID := hashVal & segmentAndOpVal
@@ -164,9 +182,13 @@ func (cache *Cache) Update(key []byte, updater Updater) (found bool, replaced bo
 	return
 }
 
-// Peek returns the value or not found error, without updating access time or counters.
-// Warning: No expiry check is performed so if an expired value is found, it will be
-// returned without error
+// Peek returns the value or an error describing why it is unavailable, without
+// updating access time or counters.
+//
+// Peek reports exactly the same errors as Get (see ErrNotFound, ErrExpired and
+// ErrLargeKey); in particular an expired entry is reported as ErrExpired
+// instead of being returned as a value. The only difference from Get is that a
+// successful Peek leaves the access time and hit/miss statistics untouched.
 func (cache *Cache) Peek(key []byte) (value []byte, err error) {
 	hashVal := hashFunc(key)
 	segID := hashVal & segmentAndOpVal
@@ -183,10 +205,11 @@ func (cache *Cache) Peek(key []byte) (value []byte, err error) {
 // In most cases, this method will not alloc a byte buffer. The only exception
 // is when the value wraps around the underlying segment ring buffer.
 //
-// The method will return ErrNotFound is there's a miss, and the function will
-// not be called. Errors returned by the function will be propagated.
-// Warning: No expiry check is performed so if an expired value is found, it will be
-// returned without error
+// The method uses the same sentinel errors as Get: ErrNotFound for a key that
+// was never stored, ErrExpired for a present but expired key (which wraps
+// ErrNotFound), and ErrLargeKey for a key that cannot be stored. The function
+// is not called when an error is returned. Errors returned by the function
+// are propagated.
 func (cache *Cache) PeekFn(key []byte, fn func([]byte) error) (err error) {
 	hashVal := hashFunc(key)
 	segID := hashVal & segmentAndOpVal
@@ -196,7 +219,8 @@ func (cache *Cache) PeekFn(key []byte, fn func([]byte) error) (err error) {
 	return
 }
 
-// GetWithBuf copies the value to the buf or returns not found error.
+// GetWithBuf copies the value to the buf or returns an error describing why it
+// is unavailable, using the same sentinel errors as Get.
 // This method doesn't allocate memory when the capacity of buf is greater or equal to value.
 func (cache *Cache) GetWithBuf(key, buf []byte) (value []byte, err error) {
 	hashVal := hashFunc(key)
@@ -207,7 +231,8 @@ func (cache *Cache) GetWithBuf(key, buf []byte) (value []byte, err error) {
 	return
 }
 
-// GetWithExpiration returns the value with expiration or not found error.
+// GetWithExpiration returns the value with expiration or an error describing
+// why it is unavailable, using the same sentinel errors as Get.
 func (cache *Cache) GetWithExpiration(key []byte) (value []byte, expireAt uint32, err error) {
 	hashVal := hashFunc(key)
 	segID := hashVal & segmentAndOpVal
@@ -217,7 +242,9 @@ func (cache *Cache) GetWithExpiration(key []byte) (value []byte, expireAt uint32
 	return
 }
 
-// GetWithExpirationAndBuf copies the value to the buf and gets with expiration or returns a not found error.
+// GetWithExpirationAndBuf copies the value to the buf and gets with expiration,
+// or returns an error describing why it is unavailable, using the same sentinel
+// errors as Get.
 // This method doesn't allocate memory when the capacity of buf is greater or equal to value.
 func (cache *Cache) GetWithExpirationAndBuf(key []byte, buf []byte) (value []byte, expireAt uint32, err error) {
 	hashVal := hashFunc(key)
@@ -229,6 +256,7 @@ func (cache *Cache) GetWithExpirationAndBuf(key []byte, buf []byte) (value []byt
 }
 
 // TTL returns the TTL time left for a given key or a not found error.
+// An expired key reports ErrExpired, matching the read entry points.
 func (cache *Cache) TTL(key []byte) (timeLeft uint32, err error) {
 	hashVal := hashFunc(key)
 	segID := hashVal & segmentAndOpVal

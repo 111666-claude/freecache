@@ -2,6 +2,7 @@ package freecache
 
 import (
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"unsafe"
 )
@@ -12,6 +13,16 @@ const ENTRY_HDR_SIZE = 24
 var ErrLargeKey = errors.New("The key is larger than 65535")
 var ErrLargeEntry = errors.New("The entry size is larger than 1/1024 of cache size")
 var ErrNotFound = errors.New("Entry not found")
+
+// ErrExpired reports that the key exists in the cache but its expiration time
+// has passed. Read-only entry points (Get, GetFn, Peek, PeekFn, ...) return it
+// consistently, so a caller can tell an expired entry apart from a key that was
+// never stored.
+//
+// ErrExpired wraps ErrNotFound: errors.Is(err, ErrNotFound) is also true. Code
+// that only treats any non-hit as a miss keeps working, while
+// errors.Is(err, ErrExpired) distinguishes the expired case.
+var ErrExpired = fmt.Errorf("Entry expired: %w", ErrNotFound)
 
 // entry pointer struct points to an entry in ring buffer
 type entryPtr struct {
@@ -171,8 +182,8 @@ func (seg *segment) touch(key []byte, hashVal uint64, expireSeconds int) (err er
 
 	now := seg.timer.Now()
 	if isExpired(hdr.expireAt, now) {
-		seg.delEntryPtr(slotId, slot, idx)
-		atomic.AddInt64(&seg.totalExpired, 1)
+		// The entry is left in place, like every other error path: an explicit
+		// Del or a later Set is still required to remove it.
 		err = ErrNotFound
 		atomic.AddInt64(&seg.missCount, 1)
 		return
@@ -274,6 +285,15 @@ func (seg *segment) view(key []byte, fn func([]byte) error, hashVal uint64, peek
 }
 
 func (seg *segment) locate(key []byte, hashVal uint64, peek bool) (hdrEntry entryHdr, ptrOffset int64, err error) {
+	// A key this large can never be stored, so both read entry points report
+	// the range problem instead of folding it into a plain miss.
+	if len(key) > 65535 {
+		err = ErrLargeKey
+		if !peek {
+			atomic.AddInt64(&seg.missCount, 1)
+		}
+		return
+	}
 	slotId := uint8(hashVal >> 8)
 	hash16 := uint16(hashVal >> 16)
 	slot := seg.getSlot(slotId)
@@ -290,15 +310,23 @@ func (seg *segment) locate(key []byte, hashVal uint64, peek bool) (hdrEntry entr
 	var hdrBuf [ENTRY_HDR_SIZE]byte
 	seg.rb.ReadAt(hdrBuf[:], ptr.offset)
 	hdr := (*entryHdr)(unsafe.Pointer(&hdrBuf[0]))
-	if !peek {
-		now := seg.timer.Now()
-		if isExpired(hdr.expireAt, now) {
-			seg.delEntryPtr(slotId, slot, idx)
-			atomic.AddInt64(&seg.totalExpired, 1)
-			err = ErrNotFound
+
+	var now uint32
+	if !peek || hdr.expireAt != 0 {
+		now = seg.timer.Now()
+	}
+	if isExpired(hdr.expireAt, now) {
+		// Reads never change the entry: an expired entry keeps its slot, its
+		// expiration and its value until a write, delete or eviction removes
+		// it, so a retry reports ErrExpired again instead of degrading into a
+		// plain miss.
+		err = ErrExpired
+		if !peek {
 			atomic.AddInt64(&seg.missCount, 1)
-			return
 		}
+		return
+	}
+	if !peek {
 		atomic.AddInt64(&seg.totalTime, int64(now-hdr.accessTime))
 		hdr.accessTime = now
 		seg.rb.WriteAt(hdrBuf[:], ptr.offset)
@@ -319,6 +347,9 @@ func (seg *segment) del(key []byte, hashVal uint64) (affected bool) {
 }
 
 func (seg *segment) ttl(key []byte, hashVal uint64) (timeLeft uint32, err error) {
+	if len(key) > 65535 {
+		return 0, ErrLargeKey
+	}
 	slotId := uint8(hashVal >> 8)
 	hash16 := uint16(hashVal >> 16)
 	slot := seg.getSlot(slotId)
@@ -342,7 +373,7 @@ func (seg *segment) ttl(key []byte, hashVal uint64) (timeLeft uint32, err error)
 			return
 		}
 	}
-	err = ErrNotFound
+	err = ErrExpired
 	return
 }
 

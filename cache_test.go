@@ -1175,3 +1175,255 @@ func TestBenchmarkCacheSet(t *testing.T) {
 		t.Errorf("current alloc count '%d' is higher than 0", alloc)
 	}
 }
+
+// readEntry is one of the two public read entry points under test. Each
+// implementation must report the same states for the same key.
+type readEntry struct {
+	name string
+	read func(cache *Cache, key []byte) (value []byte, err error)
+}
+
+var readEntries = []readEntry{
+	{"Get", func(cache *Cache, key []byte) ([]byte, error) { return cache.Get(key) }},
+	{"Peek", func(cache *Cache, key []byte) ([]byte, error) { return cache.Peek(key) }},
+	{"GetFn", func(cache *Cache, key []byte) ([]byte, error) {
+		var got []byte
+		err := cache.GetFn(key, func(v []byte) error {
+			got = append([]byte(nil), v...)
+			return nil
+		})
+		return got, err
+	}},
+	{"PeekFn", func(cache *Cache, key []byte) ([]byte, error) {
+		var got []byte
+		err := cache.PeekFn(key, func(v []byte) error {
+			got = append([]byte(nil), v...)
+			return nil
+		})
+		return got, err
+	}},
+}
+
+// mapReadErr maps an error to a retry decision without comparing error text.
+// ok reports whether the error is one of the documented states.
+func mapReadErr(err error) (state string, ok bool) {
+	switch {
+	case err == nil:
+		return "hit", true
+	case errors.Is(err, ErrExpired):
+		return "expired", true
+	case errors.Is(err, ErrNotFound):
+		return "missing", true
+	case errors.Is(err, ErrLargeKey):
+		return "range", true
+	default:
+		return "", false
+	}
+}
+
+func TestReadEntryErrorSemantics(t *testing.T) {
+	const ttl = 60
+	var now uint32 = 1_000_000
+	timer := new(mockTimer)
+	timer.SetNowCallback(func() uint32 { return now })
+	cache := NewCacheCustomTimer(512*1024, timer)
+
+	normalKey := []byte("normal-key")
+	normalVal := []byte("normal-value")
+	if err := cache.Set(normalKey, normalVal, ttl); err != nil {
+		t.Fatalf("Set(normal): %v", err)
+	}
+	expiredKey := []byte("expired-key")
+	expiredVal := []byte("expired-value")
+	if err := cache.Set(expiredKey, expiredVal, 1); err != nil {
+		t.Fatalf("Set(expired): %v", err)
+	}
+	missingKey := []byte("missing-key")
+	largeKey := bytes.Repeat([]byte("k"), 65536)
+
+	// Move the clock past the short TTL but not the long one.
+	now += 10
+
+	want := map[string]struct {
+		state string
+		value []byte
+	}{
+		"normal":  {"hit", normalVal},
+		"expired": {"expired", nil},
+		"missing": {"missing", nil},
+		"range":   {"range", nil},
+	}
+	keys := map[string][]byte{
+		"normal":  normalKey,
+		"expired": expiredKey,
+		"missing": missingKey,
+		"range":   largeKey,
+	}
+	for _, entry := range readEntries {
+		for state, key := range keys {
+			value, err := entry.read(cache, key)
+			gotState, ok := mapReadErr(err)
+			if !ok {
+				t.Errorf("%s(%s): unmapped err %v", entry.name, state, err)
+				continue
+			}
+			if gotState != want[state].state {
+				t.Errorf("%s(%s): state %q, want %q (err %v)", entry.name, state, gotState, want[state].state, err)
+			}
+			if !bytes.Equal(value, want[state].value) {
+				t.Errorf("%s(%s): value %q, want %q", entry.name, state, value, want[state].value)
+			}
+		}
+	}
+
+	// Expired wraps ErrNotFound so existing miss-only callers still compile
+	// and behave as before, while errors.Is(ErrExpired) separates the cases.
+	if !errors.Is(ErrExpired, ErrNotFound) {
+		t.Error("ErrExpired must wrap ErrNotFound")
+	}
+	if errors.Is(ErrNotFound, ErrExpired) {
+		t.Error("ErrNotFound must not map to ErrExpired")
+	}
+}
+
+func TestReadEntryErrorDoesNotChangeState(t *testing.T) {
+	const ttl = 60
+	var now uint32 = 2_000_000
+	timer := new(mockTimer)
+	timer.SetNowCallback(func() uint32 { return now })
+	cache := NewCacheCustomTimer(512*1024, timer)
+
+	key := []byte("lifecycle-key")
+	val := []byte("lifecycle-value")
+	if err := cache.Set(key, val, ttl); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	expireAtBefore, _, err := cache.GetWithExpiration(key)
+	if err != nil {
+		t.Fatalf("GetWithExpiration before expiry: %v", err)
+	}
+	_ = expireAtBefore
+
+	now += ttl + 1 // expire it
+
+	for _, entry := range readEntries {
+		for i := 0; i < 3; i++ {
+			value, err := entry.read(cache, key)
+			if !errors.Is(err, ErrExpired) {
+				t.Fatalf("%s retry %d: got err %v, want ErrExpired", entry.name, i, err)
+			}
+			if value != nil {
+				t.Fatalf("%s retry %d: got value %q for expired key", entry.name, i, value)
+			}
+		}
+	}
+
+	// Repeated error reads must not touch TTL, entry or statistics.
+	if _, err := cache.TTL(key); !errors.Is(err, ErrExpired) {
+		t.Errorf("TTL(after reads): err %v, want ErrExpired", err)
+	}
+	if count := cache.EntryCount(); count != 1 {
+		t.Errorf("EntryCount after error reads = %d, want 1", count)
+	}
+
+	// A plain miss and a range error are also stable across retries.
+	missingKey := []byte("never-stored")
+	largeKey := bytes.Repeat([]byte("k"), 65536)
+	for _, entry := range readEntries {
+		if _, err := entry.read(cache, missingKey); !errors.Is(err, ErrNotFound) || errors.Is(err, ErrExpired) {
+			t.Errorf("%s(missing): err %v, want ErrNotFound only", entry.name, err)
+		}
+		if _, err := entry.read(cache, missingKey); !errors.Is(err, ErrNotFound) || errors.Is(err, ErrExpired) {
+			t.Errorf("%s(missing retry): err %v, want ErrNotFound only", entry.name, err)
+		}
+		if _, err := entry.read(cache, largeKey); !errors.Is(err, ErrLargeKey) {
+			t.Errorf("%s(range): err %v, want ErrLargeKey", entry.name, err)
+		}
+	}
+
+	// The expired entry is still present, so the original Del entry removes it
+	// and a following write starts from a clean slot.
+	if !cache.Del(key) {
+		t.Error("Del(expired key) should report the entry as affected")
+	}
+	if _, err := cache.Get(key); !errors.Is(err, ErrNotFound) || errors.Is(err, ErrExpired) {
+		t.Errorf("Get(after Del): err %v, want plain ErrNotFound", err)
+	}
+	if cache.Del(key) {
+		t.Error("second Del should not report the entry as affected")
+	}
+	now += 1
+	newVal := []byte("rewritten")
+	if err := cache.Set(key, newVal, 0); err != nil {
+		t.Fatalf("Set after Del: %v", err)
+	}
+	for _, entry := range readEntries {
+		value, err := entry.read(cache, key)
+		if err != nil || !bytes.Equal(value, newVal) {
+			t.Errorf("%s(after rewrite): value %q err %v, want %q, nil", entry.name, value, err, newVal)
+		}
+	}
+}
+
+// TestReadEntryStatistics checks that interleaving Get with Peek and with
+// keys of every state leaves the plain Get hit/miss counts unchanged: Peek
+// and the zero-copy PeekFn contribute nothing, and a Get of a corrected key
+// adds exactly one hit.
+func TestReadEntryStatistics(t *testing.T) {
+	var now uint32 = 3_000_000
+	timer := new(mockTimer)
+	timer.SetNowCallback(func() uint32 { return now })
+	cache := NewCacheCustomTimer(512*1024, timer)
+
+	normalKey := []byte("stats-normal")
+	expiredKey := []byte("stats-expired")
+	missingKey := []byte("stats-missing")
+	if err := cache.Set(normalKey, []byte("v"), 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.Set(expiredKey, []byte("v"), 1); err != nil {
+		t.Fatal(err)
+	}
+	now += 5
+
+	seq := []struct {
+		key  []byte
+		hit  bool
+		peek bool
+	}{
+		{normalKey, true, false},
+		{missingKey, false, false},
+		{expiredKey, false, false},
+		{normalKey, true, true},
+		{missingKey, false, true},
+		{expiredKey, false, true},
+		{normalKey, true, false},
+		{bytes.Repeat([]byte("k"), 65536), false, false},
+	}
+	var wantHits, wantMisses int64
+	for _, step := range seq {
+		if step.peek {
+			if _, err := cache.Peek(step.key); !errors.Is(err, ErrNotFound) && err != nil {
+				t.Fatalf("Peek: %v", err)
+			}
+			if err := cache.PeekFn(step.key, func([]byte) error { return nil }); !errors.Is(err, ErrNotFound) && err != nil {
+				t.Fatalf("PeekFn: %v", err)
+			}
+			continue // peek entries must not move counters
+		}
+		if _, err := cache.Get(step.key); err != nil && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrLargeKey) {
+			t.Fatalf("Get: %v", err)
+		}
+		if step.hit {
+			wantHits++
+		} else {
+			wantMisses++
+		}
+	}
+	if got := cache.HitCount(); got != wantHits {
+		t.Errorf("HitCount = %d, want %d", got, wantHits)
+	}
+	if got := cache.MissCount(); got != wantMisses {
+		t.Errorf("MissCount = %d, want %d", got, wantMisses)
+	}
+}
