@@ -51,6 +51,47 @@ fmt.Println("deleted key ", affected)
 fmt.Println("entry count ", cache.EntryCount())
 ```
 
+## Atomic batches
+
+`SetBatch` writes many keys as one generation. A batch may mix overwriting
+existing keys and adding new keys, and every entry carries its own value and
+`ExpireSeconds` (same semantics as `Set`).
+
+```go
+entries := []freecache.BatchEntry{
+    {Key: []byte("existing"), Value: []byte("new-value"), ExpireSeconds: 60},
+    {Key: []byte("brand-new"), Value: []byte("v"), ExpireSeconds: 0},
+}
+res, err := cache.SetBatch(ctx, entries)
+if err != nil {
+    // ErrBatchAborted: the whole batch was rolled back, the cache still holds
+    // the complete previous generation. Retry with the same entries slice.
+    return err
+}
+_ = res.Inserted    // keys absent before the commit
+_ = res.Overwritten // keys present before the commit
+```
+
+The commit locks every affected segment in ascending segment order and applies
+the entries through the same write path as `Set`, so values, overwrites, TTLs
+and counters are identical to applying the entries one by one. A single-key
+read blocks for the whole commit and then sees either the complete old
+generation or the complete new one, never a prefix. If the context is
+canceled between entries or the commit fails, all touched segments are
+restored to their exact pre-commit state (ring buffer, index, tombstones and
+statistics), so repeating the same batch after failures never accumulates
+half-written values, tombstones or duplicate counters.
+
+For explicit prepare/commit/cancel control use `PrepareBatch`,
+`(*Batch).Commit(ctx)` and `(*Batch).Cancel`. A `Batch` is single-use; a retry
+starts a fresh attempt from the original input. The lifecycle and parity
+guarantees are covered by the focused tests:
+
+```sh
+go test -run TestBatchSet -count=1
+go test -race -run TestBatchSet -count=1
+```
+
 ## Notice
 
 * Memory is preallocated.
